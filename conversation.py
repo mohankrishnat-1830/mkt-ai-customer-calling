@@ -107,25 +107,40 @@ def session(c,slug,id,token,active=True):
     if not isinstance(token,str) or len(token)>200:raise ApiError(401,"Invalid session")
     expected=row["token_hash"] if row else "0"*64
     if not hmac.compare_digest(expected,token_hash(token)) or not row:raise ApiError(401,"Invalid session")
-    if active and (row["state"]!="active" or row["expires"]<int(time.time())):raise ApiError(409,"Conversation closed or expired")
+    if active and (row["state"]!="active" or row["expires"]<=int(time.time())):raise ApiError(409,"Conversation closed or expired")
     return row
 def turn(c,slug,id,body,token):
     from app import ApiError
-    c.execute("BEGIN IMMEDIATE");row=session(c,slug,id,token)
     action=body.get("action","answer")
+    # Optional model inference runs without a SQLite write lock. Re-check authorization and turn
+    # version after inference so a competing correction, opt-out or withdrawal is not overwritten.
+    draft_result=None;draft_version=None
+    preliminary=body.get("text","")
+    if action=="guide" and isinstance(preliminary,str) and 1<=len(preliminary.strip())<=500 and len(preliminary)<=500 and not corrections.OPT_OUT.search(preliminary):
+        candidate=session(c,slug,id,token)
+        if candidate["model_consent"] and candidate["exchanges"]<30 and local_model.enabled():
+            draft_version=candidate["exchanges"]
+            draft_result=local_model.assist(candidate["guidance"],preliminary)
+    c.execute("BEGIN IMMEDIATE")
+    row=session(c,slug,id,token,active=action!="withdraw")
     if action=="withdraw":
+        if row["state"]!="active":raise ApiError(409,"Conversation already completed")
         c.execute("DELETE FROM conversations WHERE id=?",(id,))
         return {"state":"withdrawn","reply":"Your unfinished conversation was deleted."}
     if action not in ["answer","guide","escalate","correct","optout"]:raise ApiError(400,"Invalid action")
     q=json.loads(row["survey"]);step=row["step"];answers=json.loads(row["answers"]);turns=json.loads(row["turns"])
     esc=bool(row["escalation"]);transcript=bool(row["transcript_consent"]);optout=bool(row["contact_optout"])
-    # Bound transcript size to prevent self-hosted storage abuse.
-    if row["exchanges"]>=30 and action!="answer":raise ApiError(429,"Conversation turn limit reached; withdraw or finish.")
     source="deterministic"
     text=body.get("value",body.get("text",""))
     if isinstance(text,str) and len(text)<=500:
         if corrections.OPT_OUT.search(text):action="optout"
         elif action=="answer" and corrections.NEG.search(text) and corrections.delay(text) is not None and any(corrections.delay(v) is not None for v in answers.values()):action="correct"
+    # Apply the cap AFTER interpreting a natural-language correction/opt-out. Remaining
+    # questionnaire answers can finish (max 10); withdrawal/first opt-out always work.
+    if row["exchanges"]>=30 and action not in {"answer","optout"}:
+        raise ApiError(429,"Conversation turn limit reached; answer remaining questions, withdraw or finish.")
+    if action=="optout" and optout:
+        return {**output(row,"Your contact opt-out is already active. No follow-up will be queued."),"response_source":"deterministic"}
     if action=="optout":
         optout=True
         reply="Understood. We will not queue any follow-up contact for this conversation. You may continue with feedback or withdraw. "+(q[step]["text"] if step<len(q) else "Finish when ready.")
@@ -142,7 +157,9 @@ def turn(c,slug,id,body,token):
     elif action=="guide":
         text=body.get("text","")
         if not isinstance(text,str) or len(text)>500:raise ApiError(400,"Guidance request too long")
-        draft=local_model.assist(row["guidance"],text) if row["model_consent"] and text.strip() else None
+        if draft_version is not None and row["exchanges"]!=draft_version:
+            raise ApiError(409,"Conversation changed while local guidance was preparing; retry.")
+        draft=draft_result if row["model_consent"] and text.strip() else None
         if draft:
             source="local_model_draft"
             reply="Local AI draft; verify with our team: "+draft+" "
@@ -209,7 +226,10 @@ def transcribe(c,slug,id,token,audio,mime):
     row=session(c,slug,id,token)
     if not row["speech_consent"]:raise ApiError(403,"Local microphone consent required")
     if not local_speech.enabled():raise ApiError(503,"No offline speech model configured; type your answer.")
+    if local_speech.pcm_bytes(audio,mime) is None:raise ApiError(400,"Audio must be uncompressed 16 kHz mono 16-bit PCM WAV, at most 15 seconds")
     text=local_speech.transcribe(audio,mime)
+    # Withdrawal during local inference must discard the result.
+    session(c,slug,id,token)
     if text is None:raise ApiError(503,"Local speech recognition unavailable; type your answer.")
     return {"text":text,"source":"installed_local_whisper","review_before_submit":True}
 

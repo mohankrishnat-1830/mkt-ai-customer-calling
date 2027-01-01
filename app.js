@@ -41,7 +41,7 @@ function setupAccess(data){
  $("keyStatus").textContent="Active · project-admin scope · last changed "+fmtDate(data.key_changed_at);
  $("keyConfirm").placeholder="rotate "+project+" or revoke "+project;
  const a=$("agentStatus");a.replaceChildren();
- for(const [label,value] of [["Conversation engine","Rules-based"],["Local language model",data.local_model_configured?"Configured; operator test required":"Not configured"],["Offline speech",data.local_speech_configured?"Configured; device test required":"Not configured"],["Contact workflow","Manual consented tasks only"],["Automatic outreach","Disabled"]])stat(a,label,value);
+ for(const [label,value] of [["Conversation engine","Rules-based"],["Local language model",data.local_model_configured?"Configured; operator test required":"Not configured"],["Offline speech",data.local_speech_configured?"Configured; device test required":"Not configured"],["Contact workflow","Manual supplied-contact tasks only"],["Contact ownership","Not independently verified"],["Automatic outreach","Disabled"]])stat(a,label,value);
 }
 function renderAudit(events){const a=$("auditLog");a.replaceChildren();if(!events.length){a.append(node("p","No administrative events yet.","muted"));return}
  for(const event of events){const row=node("div",undefined,"stat-row");const left=node("div");left.append(node("strong",event.operation.replaceAll("."," · ")),node("small",event.target?"Record "+event.target:"Project event"));row.append(left,node("span",fmtDate(event.at)));a.append(row)}}
@@ -88,7 +88,7 @@ function render(target,items,queue){
  const d=node("article",undefined,"feedback-item");
  const top=node("div",undefined,"record-head");top.append(node("strong",row.rating+" / 5 ★"),node("span",row.status,"status-badge "+row.status),node("small",fmtDate(row.created_at)));d.append(top);
  d.append(node("p",row.message||"(No written message)","record-message"));
- if(row.email&&row.followup_state==="pending")d.append(node("p","Consent-based follow-up: "+row.email,"contact-note"));
+ if(row.email&&row.followup_state==="pending")d.append(node("p","Contact supplied with opt-in (ownership unverified): "+row.email,"contact-note"));
  if(row.due_at&&row.followup_state==="pending"){const late=row.due_at*1000<Date.now();d.append(node("span",(late?"Overdue · ":"Due · ")+fmtDate(row.due_at),"status-badge "+(late?"overdue":"pending")))}
  if(row.followup_state==="cancelled"||row.followup_state==="done")d.append(node("span","Follow-up "+row.followup_state,"status-badge"));
  const act=node("div",undefined,"actions");

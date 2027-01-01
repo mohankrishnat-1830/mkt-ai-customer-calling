@@ -22,9 +22,31 @@ $("correct").onclick=()=>{const v=$("correction").value.trim();if(v){turn("corre
 $("guide").onclick=()=>turn("guide",{text:$("answer").value.trim()||"Please explain what to do next."});$("escalate").onclick=()=>turn("escalate");
 $("withdraw").onclick=()=>{if(confirm("Delete this unfinished conversation?"))turn("withdraw")};
 $("listen").onclick=()=>{if(!("speechSynthesis" in window)){warning("Read-aloud unavailable on this device.");return}const voice=speechSynthesis.getVoices().find(v=>v.localService&&v.lang.toLowerCase().startsWith((navigator.language||"en").slice(0,2).toLowerCase()))||speechSynthesis.getVoices().find(v=>v.localService);if(!voice){warning("No local speech voice available; read the text instead.");return}speechSynthesis.cancel();const utter=new SpeechSynthesisUtterance(last);utter.voice=voice;speechSynthesis.speak(utter)};
+async function toPcmWav(blob){
+ // Decode only the locally recorded microphone clip in the browser, not customer-supplied compressed files on the server.
+ const AC=window.AudioContext||window.webkitAudioContext;
+ if(!AC||!window.OfflineAudioContext)throw Error("Offline audio conversion unavailable; type your answer.");
+ const context=new AC();let decoded;
+ try{decoded=await context.decodeAudioData(await blob.arrayBuffer())}finally{await context.close()}
+ const frames=Math.min(240000,Math.floor(decoded.duration*16000));
+ if(frames<1)throw Error("No microphone audio captured.");
+ const off=new OfflineAudioContext(1,frames,16000),src=off.createBufferSource();
+ src.buffer=decoded;src.connect(off.destination);src.start(0);
+ const rendered=await off.startRendering(),samples=rendered.getChannelData(0);
+ const output=new ArrayBuffer(44+samples.length*2),view=new DataView(output);
+ const ascii=(offset,text)=>{for(let i=0;i<text.length;i++)view.setUint8(offset+i,text.charCodeAt(i))};
+ ascii(0,"RIFF");view.setUint32(4,36+samples.length*2,true);ascii(8,"WAVE");ascii(12,"fmt ");
+ view.setUint32(16,16,true);view.setUint16(20,1,true);view.setUint16(22,1,true);
+ view.setUint32(24,16000,true);view.setUint32(28,32000,true);view.setUint16(32,2,true);view.setUint16(34,16,true);
+ ascii(36,"data");view.setUint32(40,samples.length*2,true);
+ for(let i=0;i<samples.length;i++){const n=Math.max(-1,Math.min(1,samples[i]));view.setInt16(44+i*2,n<0?n*32768:n*32767,true)}
+ return new Blob([output],{type:"audio/wav"})
+}
 async function sendLocalAudio(blob){
  try{
    if(blob.size>8_000_000){warning("Clip too large. Use a shorter answer.");return}
+   blob=await toPcmWav(blob);
+   if(blob.size>520000){warning("Clip too large. Use a shorter answer.");return}
    const r=await fetch(base+"/"+id+"/transcribe",{method:"POST",headers:{"Content-Type":blob.type||"audio/webm","X-Conversation-Token":token},body:blob});
    const data=await r.json();if(!r.ok)throw Error(data.error||"Speech request failed");
    const input=next?$("answer"):$("correction");input.value=data.text;input.focus();
