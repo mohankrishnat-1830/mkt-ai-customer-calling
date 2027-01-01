@@ -1,7 +1,7 @@
 """Optional browser UI acceptance. Requires local playwright + Chromium; no external services."""
 import os,re,shutil,subprocess,sys,tempfile,unittest
 from pathlib import Path
-try:from playwright.sync_api import sync_playwright
+try:from playwright.sync_api import sync_playwright,expect,Error
 except ImportError:sync_playwright=None
 BASE=Path(__file__).resolve().parent
 CHROME=os.getenv("CRM_TEST_BROWSER") or shutil.which("chromium") or shutil.which("google-chrome")
@@ -67,12 +67,33 @@ class UITest(unittest.TestCase):
                 talk.close()
                 page.locator('[data-tab="integration"]').click()
                 self.assertIn("PROJECT_API_KEY",page.locator("#apiPrivate").input_value())
+                # Hold one old-key audit request open during rotation. A new-key refresh must
+                # supersede it, and the delayed response must not clear the new credential.
+                stale=[]
+                def hold_old_audit(route):
+                    if not stale:
+                        # Take the actual pre-rotation response snapshot, but delay its delivery.
+                        stale.append((route,route.fetch()));return
+                    route.continue_()
+                page.route("**/api/projects/ui/audit",hold_old_audit)
+                with page.expect_request(lambda req:req.url.endswith("/api/projects/ui/audit")):
+                    page.get_by_role("button",name="Refresh",exact=True).click()
                 page.locator("#keyConfirm").fill("rotate ui");page.get_by_role("button",name="Rotate project key").click()
                 page.locator("#newKeyPanel").wait_for(state="visible")
-                self.assertNotEqual(page.locator("#newKeyValue").input_value(),key)
+                rotated=page.locator("#newKeyValue").input_value()
+                self.assertNotEqual(rotated,key)
+                self.assertEqual(page.request.get(url+"/api/projects/ui/access",headers={"Authorization":"Bearer "+key}).status,401)
+                self.assertEqual(page.request.get(url+"/api/projects/ui/access",headers={"Authorization":"Bearer "+rotated}).status,200)
+                expect(page.get_by_role("button",name="Dismiss",exact=True)).to_be_enabled()
+                self.assertTrue(stale)
+                # Try delivering the stale response only after the fresh-data refresh; the
+                # app has aborted it. Resolve the interception explicitly for clean teardown.
+                try:stale[0][0].fulfill(response=stale[0][1])
+                except Error:pass
+                page.unroute("**/api/projects/ui/audit",hold_old_audit)
                 page.locator("#dismissKey").click();page.locator("#newKeyPanel").wait_for(state="hidden")
                 page.locator('[data-tab="audit"]').click()
-                self.assertIn("key · rotated",page.locator("#auditLog").inner_text())
+                expect(page.locator("#auditLog")).to_contain_text("key · rotated")
                 for width in [1440,768,390,320]:
                     page.set_viewport_size({"width":width,"height":900})
                     for tab in ["overview","inbox","followups","agent","integration","audit"]:

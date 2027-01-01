@@ -1,10 +1,10 @@
 "use strict";
 const $=id=>document.getElementById(id), node=(tag,text,cls)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(cls)el.className=cls;return el};
-let project="",key="",inbox=[],activeView="overview",questions=[],surveyLoaded=false,busy=false,generation=0;
+let project="",key="",inbox=[],activeView="overview",questions=[],surveyLoaded=false,busy=false,generation=0,refreshController=null,credentialChanging=false;
 const notice=(text)=>{$("notice").textContent=text};
-async function api(path,options={}){
+async function api(path,options={},credential=key){
  const headers={"Content-Type":"application/json",...(options.headers||{})};
- if(key)headers.Authorization="Bearer "+key;
+ if(credential)headers.Authorization="Bearer "+credential;
  const r=await fetch(path,{...options,headers,cache:"no-store"});
  if(!r.ok){let error="Request failed ("+r.status+")";try{error=(await r.json()).error||error}catch{}const e=Error(error);e.status=r.status;throw e}
  return r;
@@ -60,20 +60,38 @@ function renderQuestions(){
 }
 $("addQuestion").onclick=()=>{if(questions.length>=10)return;let i=1;while(questions.some(q=>q.id==="question_"+i))i++;questions.push({id:"question_"+i,kind:"text",text:""});renderQuestions()};
 $("applyJson").onclick=()=>{try{const data=JSON.parse($("questionnaire").value);if(!Array.isArray(data)||data.length<1||data.length>10||data.some(q=>!q||typeof q!=="object"||typeof q.id!=="string"||typeof q.text!=="string"||!["rating","text"].includes(q.kind)))throw Error("JSON must contain 1–10 valid question objects.");questions=data;renderQuestions();notice("JSON loaded into editor. Save to apply.")}catch(e){notice(e.message)}};
-async function refresh(loadSurvey=false){
- if(busy)return;busy=true;const run=++generation;
- $("refresh").disabled=true;$("loginButton").disabled=true;
+function syncControls(){
+ $("refresh").disabled=busy||credentialChanging;$("loginButton").disabled=busy||credentialChanging;
+ for(const id of ["rotateKey","revokeKey","signout","dismissKey"])$(id).disabled=credentialChanging;
+}
+function invalidateRefresh(){
+ generation++;if(refreshController)refreshController.abort();refreshController=null;busy=false;syncControls();
+}
+async function refresh(loadSurvey=false,allowDuringKeyChange=false){
+ if(!key||!project||credentialChanging&&!allowDuringKeyChange)return false;
+ // Supersede any in-flight refresh. Snapshot the exact tenant/key for every request.
+ if(refreshController)refreshController.abort();
+ const controller=new AbortController();refreshController=controller;busy=true;
+ const run=++generation,slug=project,credential=key,url="/api/projects/"+encodeURIComponent(slug)+"/";
+ const request=resource=>api(url+resource,{signal:controller.signal},credential).then(r=>r.json());
+ syncControls();
  try{
- const info=await api(base()+"access").then(r=>r.json());
- const [stats,items,queue,events]=await Promise.all(["stats","feedback","queue","audit"].map(x=>api(base()+x).then(r=>r.json())));
- let survey=null;if(loadSurvey||!surveyLoaded)survey=await api(base()+"survey").then(r=>r.json());
- if(run!==generation)return;
+ const info=await request("access");
+ const [stats,items,queue,events]=await Promise.all(["stats","feedback","queue","audit"].map(request));
+ let survey=null;if(loadSurvey||!surveyLoaded)survey=await request("survey");
+ if(run!==generation||slug!==project||credential!==key)return false;
  setupAccess(info);renderMetrics(stats);renderAudit(events);inbox=items;filterInbox();render("queue",queue,true);
  if(survey){questions=survey.questions;$("guidance").value=survey.guidance;renderQuestions();surveyLoaded=true}
  $("dashboard").hidden=false;$("loginCard").hidden=true;$("hero").hidden=true;document.body.classList.add("workspace-mode");
- $("login").elements.key.value="";showView(activeView);notice("Workspace refreshed.");
- }catch(e){if(run===generation){if(e.status===401){signOut("Access denied or key invalidated. Sign in with an active project key.");}else notice(e.message)}}
- finally{busy=false;$("refresh").disabled=false;$("loginButton").disabled=false}
+ $("login").elements.key.value="";showView(activeView);notice("Workspace refreshed.");return true;
+ }catch(e){
+ if(run===generation&&e.name!=="AbortError"){
+ if(e.status===401){signOut("Access denied or key invalidated. Sign in with an active project key.");}else notice(e.message)}
+ return false;
+ }finally{
+ // An obsolete completion cannot unlock controls owned by a newer refresh.
+ if(run===generation){refreshController=null;busy=false;syncControls()}
+ }
 }
 function filterInbox(){
  const text=$("filterText").value.toLowerCase(),status=$("filterStatus").value,rating=$("filterRating").value;
@@ -92,39 +110,50 @@ function render(target,items,queue){
  if(row.due_at&&row.followup_state==="pending"){const late=row.due_at*1000<Date.now();d.append(node("span",(late?"Overdue · ":"Due · ")+fmtDate(row.due_at),"status-badge "+(late?"overdue":"pending")))}
  if(row.followup_state==="cancelled"||row.followup_state==="done")d.append(node("span","Follow-up "+row.followup_state,"status-badge"));
  const act=node("div",undefined,"actions");
- const action=(label,fn,cls="secondary")=>{const b=node("button",label,cls);b.onclick=async()=>{b.disabled=true;try{await fn();await refresh()}catch(e){notice(e.message)}finally{b.disabled=false}};act.append(b)};
+ const action=(label,fn,cls="secondary")=>{const b=node("button",label,cls);b.onclick=async()=>{if(credentialChanging){notice("Wait for the key operation to finish.");return}const slug=project,credential=key;b.disabled=true;try{await fn();if(slug===project&&credential===key)await refresh()}catch(e){if(slug===project&&credential===key)notice(e.message)}finally{b.disabled=false}};act.append(b)};
  const patch=(body)=>api(base()+"feedback/"+row.id,{method:"PATCH",body:JSON.stringify(body)});
  if(row.status==="new")action("Mark reviewed",()=>patch({status:"reviewed"}));
  if(row.status!=="resolved")action("Resolve feedback",()=>patch({status:"resolved"}));
  if(row.followup_state==="pending"){action("Complete task",()=>patch({followup_state:"done"}));action("Cancel task",()=>patch({followup_state:"cancelled"}))}
- if(!queue){const detail=node("button","Conversation details","plain");detail.onclick=async()=>{detail.disabled=true;try{const data=await api(base()+"conversation/"+row.id).then(r=>r.json());const pre=node("pre",JSON.stringify(data,null,2));d.append(pre)}catch(e){notice(e.status===404?"This record was submitted directly, without a linked conversation.":e.message);detail.disabled=false}};act.append(detail)}
+ if(!queue){const detail=node("button","Conversation details","plain");detail.onclick=async()=>{if(credentialChanging)return;const slug=project,credential=key;detail.disabled=true;try{const data=await api(base()+"conversation/"+row.id).then(r=>r.json());if(slug!==project||credential!==key)return;const pre=node("pre",JSON.stringify(data,null,2));d.append(pre)}catch(e){if(slug===project&&credential===key)notice(e.status===404?"This record was submitted directly, without a linked conversation.":e.message);detail.disabled=false}};act.append(detail)}
  if(!queue)action("Delete",async()=>{if(confirm("Permanently delete stored feedback and its linked conversation?"))await api(base()+"feedback/"+row.id,{method:"DELETE"})},"danger-text");
  d.append(act);holder.append(d);
  }
 }
 $("login").onsubmit=e=>{e.preventDefault();const f=new FormData(e.target);project=String(f.get("slug"));key=String(f.get("key"));surveyLoaded=false;refresh(true)};
 $("refresh").onclick=()=>refresh(false);
-$("saveSurvey").onclick=async()=>{const b=$("saveSurvey");b.disabled=true;try{const result=await api(base()+"survey",{method:"PATCH",body:JSON.stringify({questions,guidance:$("guidance").value})}).then(r=>r.json());questions=result.questions;renderQuestions();await refresh();notice("Questionnaire saved for future conversations.")}catch(e){notice(e.message)}finally{b.disabled=false}};
+$("saveSurvey").onclick=async()=>{if(credentialChanging){notice("Wait for the key operation to finish.");return}const slug=project,credential=key,b=$("saveSurvey");b.disabled=true;try{const result=await api(base()+"survey",{method:"PATCH",body:JSON.stringify({questions,guidance:$("guidance").value})}).then(r=>r.json());if(slug!==project||credential!==key)return;questions=result.questions;renderQuestions();await refresh();if(slug===project&&credential===key)notice("Questionnaire saved for future conversations.")}catch(e){if(slug===project&&credential===key)notice(e.message)}finally{b.disabled=false}};
 function signOut(text="Signed out."){
- generation++;key="";project="";surveyLoaded=false;inbox=[];questions=[];activeView="overview";
+ invalidateRefresh();key="";project="";surveyLoaded=false;inbox=[];questions=[];activeView="overview";
  $("login").reset();$("loginCard").hidden=false;$("dashboard").hidden=true;$("hero").hidden=false;document.body.classList.remove("workspace-mode");
  for(const id of ["metrics","items","queue","auditLog","questionBuilder","ratingBars","usage","agentStatus","queueSummary"])$(id).replaceChildren();
  for(const id of ["keyConfirm","newKeyValue","questionnaire","guidance","apiPublic","apiPrivate"])$(id).value="";
  $("newKeyPanel").hidden=true;notice(text)
 }
-$("signout").onclick=()=>signOut();
+$("signout").onclick=()=>{if(!credentialChanging)signOut()};
 async function changeKey(operation){
- const confirmation=$("keyConfirm").value;
- if(confirmation!==operation+" "+project){notice("Type exactly: "+operation+" "+project);return}
+ if(credentialChanging||!project||!key)return;
+ const slug=project,credential=key,confirmation=$("keyConfirm").value;
+ if(confirmation!==operation+" "+slug){notice("Type exactly: "+operation+" "+slug);return}
  if(!confirm(operation==="rotate"?"Rotate this project's key? The previous key stops working immediately.":"Revoke this project's admin access? Public feedback intake remains available; use the local CLI to recover."))return;
- try{const result=await api(base()+"keys/"+operation,{method:"POST",body:JSON.stringify({confirmation})}).then(r=>r.json());
+ // Any pre-rotation refresh may use the old key. Invalidate it before the mutation,
+ // and keep the one-time result visible until a new-credential refresh completes.
+ credentialChanging=true;invalidateRefresh();syncControls();
+ try{
+ const result=await api("/api/projects/"+encodeURIComponent(slug)+"/keys/"+operation,{method:"POST",body:JSON.stringify({confirmation})},credential).then(r=>r.json());
+ if(slug!==project||credential!==key)return;
  if(operation==="revoke"){signOut("Project access revoked. Use the local CLI to issue a new key.");return}
- key=result.api_key;$("keyConfirm").value="";$("newKeyValue").value=key;$("newKeyPanel").hidden=false;await refresh();notice("Key rotated. Store it privately now.")}catch(e){notice(e.message)}
+ key=result.api_key;$("keyConfirm").value="";$("newKeyValue").value=key;$("newKeyPanel").hidden=false;
+ notice("Key rotated. Refreshing workspace with the new credential…");
+ const refreshed=await refresh(false,true);
+ if(slug===project&&key===result.api_key)notice(refreshed?"Key rotated. Store it privately now.":"Key rotated. Save the new key, then retry Refresh for the latest workspace data.");
+ }catch(e){if(slug===project&&credential===key){if(e.status===401)signOut("Key no longer active. Sign in with an active project key.");else notice(e.message)}}
+ finally{credentialChanging=false;syncControls()}
 }
 $("rotateKey").onclick=()=>changeKey("rotate");$("revokeKey").onclick=()=>changeKey("revoke");
-$("dismissKey").onclick=()=>{$("newKeyValue").value="";$("newKeyPanel").hidden=true;notice("New key display cleared.")};
+$("dismissKey").onclick=()=>{if(credentialChanging)return;$("newKeyValue").value="";$("newKeyPanel").hidden=true;notice("New key display cleared.")};
 document.querySelectorAll("[data-copy]").forEach(b=>b.onclick=async()=>{const el=$(b.dataset.copy);const value=el.value??el.textContent;try{await navigator.clipboard.writeText(value);notice("Copied.")}catch{if(el.select){el.focus();el.select();notice("Select and copy this text manually.")}else notice("Clipboard unavailable. Select the text manually.")}});
-$("download").onclick=async()=>{try{const blob=await api(base()+"export").then(r=>r.blob());const url=URL.createObjectURL(blob);const a=node("a");a.href=url;a.download="feedback.csv";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}catch(e){notice(e.message)}};
+$("download").onclick=async()=>{if(credentialChanging){notice("Wait for the key operation to finish.");return}try{const blob=await api(base()+"export").then(r=>r.blob());const url=URL.createObjectURL(blob);const a=node("a");a.href=url;a.download="feedback.csv";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}catch(e){notice(e.message)}};
 const match=location.pathname.match(/^\/f\/([a-z0-9-]{2,50})$/);
 if(match){
  $("admin").hidden=true;$("customer").hidden=false;project=match[1];
