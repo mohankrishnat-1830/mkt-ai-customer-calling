@@ -1,0 +1,1 @@
+Original project source is released under the MIT License (see LICENSE). Python, SQLite, browser APIs, and optional local-model software retain their own respective licenses. No third-party project code was copied.
